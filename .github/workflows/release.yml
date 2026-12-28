@@ -1,88 +1,100 @@
-name: Build Windows Installer
+name: Build Installers (Windows, macOS, Linux)
 
 on:
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach artifacts to"
+        required: true
+        default: "v2.1.0"
 
 permissions:
   contents: write
 
 jobs:
-  build-installer:
-    runs-on: windows-latest
-
+  build:
+    name: Build ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            sep: ";"
+            icon: icon.ico
+            label: Windows
+          - os: macos-latest
+            sep: ":"
+            icon: icon.png
+            label: macOS
+          - os: ubuntu-latest
+            sep: ":"
+            icon: icon.png
+            label: Linux
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-
+      - name: Install Linux system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libgl1 libegl1 libxkbcommon-x11-0 libdbus-1-3 libfontconfig1
       - name: Install dependencies
-        shell: cmd
+        shell: bash
         run: |
           python -m pip install --upgrade pip
-          if exist requirements.txt (
-            pip install -r requirements.txt
-          )
+          pip install -r requirements.txt
           pip install pyinstaller
-
-      - name: Build EXE
-        shell: cmd
+      - name: Build with PyInstaller
+        shell: bash
         run: |
-          pyinstaller ^
-            --noconfirm ^
-            --clean ^
-            --windowed ^
-            --onefile ^
-            --name "PLIP-Studio" ^
-            --icon "icon.ico" ^
-            --add-data "icon.png;." ^
-            plip_studio.py
-
-      - name: Install Inno Setup
-        run: |
-          choco install innosetup -y
-
-      - name: Create Installer Script
+          pyinstaller --noconfirm --clean --windowed --name PLIP-Studio --icon "${{ matrix.icon }}" --add-data "icon.png${{ matrix.sep }}." --add-data "icon.ico${{ matrix.sep }}." --hidden-import pymol --hidden-import plip --hidden-import PyQt5 --hidden-import numpy --hidden-import scipy --hidden-import pandas --hidden-import matplotlib --hidden-import rdkit --hidden-import openbabel --collect-all pymol --collect-all plip plip_studio.py
+      - name: Package Windows installer
+        if: runner.os == 'Windows'
         shell: powershell
         run: |
-          @"
-          [Setup]
-          AppName=PLIP Studio
-          AppVersion=${{ github.event.release.tag_name }}
-          DefaultDirName={autopf}\PLIP Studio
-          DefaultGroupName=PLIP Studio
-          OutputDir=installer
-          OutputBaseFilename=PLIP-Studio-Setup-${{ github.event.release.tag_name }}
-          Compression=lzma
-          SolidCompression=yes
-          ArchitecturesInstallIn64BitMode=x64
-          SetupIconFile=icon.ico
-
-          [Files]
-          Source: "dist\PLIP-Studio.exe"; DestDir: "{app}"; Flags: ignoreversion
-
-          [Icons]
-          Name: "{group}\PLIP Studio"; Filename: "{app}\PLIP-Studio.exe"
-          Name: "{autodesktop}\PLIP Studio"; Filename: "{app}\PLIP-Studio.exe"
-
-          [Run]
-          Filename: "{app}\PLIP-Studio.exe"; Description: "Launch PLIP Studio"; Flags: nowait postinstall skipifsilent
-          "@ | Out-File -Encoding UTF8 installer.iss
-
-      - name: Build Installer
-        shell: cmd
+          $tag = "${{ github.event.release.tag_name || inputs.tag }}"
+          $version = $tag.TrimStart('v')
+          New-Item -ItemType Directory -Force -Path Output | Out-Null
+          $lines = @('[Setup]', 'AppName=PLIP Studio', "AppVersion=$version", 'DefaultDirName={autopf}\PLIP Studio', 'DefaultGroupName=PLIP Studio', 'OutputDir=Output', "OutputBaseFilename=PLIP-Studio-$tag-Windows-Setup", 'Compression=lzma', 'SolidCompression=yes', 'WizardStyle=modern', 'SetupIconFile=icon.ico', 'UninstallDisplayIcon={app}\PLIP-Studio.exe', '[Tasks]', 'Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional icons:"', '[Files]', 'Source: "dist\PLIP-Studio\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs', '[Icons]', 'Name: "{group}\PLIP Studio"; Filename: "{app}\PLIP-Studio.exe"', 'Name: "{autodesktop}\PLIP Studio"; Filename: "{app}\PLIP-Studio.exe"; Tasks: desktopicon', '[Run]', 'Filename: "{app}\PLIP-Studio.exe"; Description: "Launch PLIP Studio"; Flags: nowait postinstall skipifsilent')
+          $lines | Set-Content -Encoding ASCII installer.iss
+          choco install innosetup -y --no-progress
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          Copy-Item Output\*.exe release-assets\
+          Compress-Archive -Path dist\PLIP-Studio\* -DestinationPath "release-assets\PLIP-Studio-$tag-Windows-portable.zip" -Force
+      - name: Package macOS app
+        if: runner.os == 'macOS'
+        shell: bash
         run: |
-          mkdir installer
-          "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer.iss
-
-      - name: Upload Installer to Release
-        uses: softprops/action-gh-release@v2
+          TAG="${{ github.event.release.tag_name || inputs.tag }}"
+          mkdir -p release-assets dmg-root
+          cp -R "dist/PLIP-Studio.app" dmg-root/
+          ditto -c -k --keepParent "dist/PLIP-Studio.app" "release-assets/PLIP-Studio-$TAG-macOS.zip"
+          hdiutil create -volname "PLIP Studio" -srcfolder dmg-root -ov -format UDZO "release-assets/PLIP-Studio-$TAG-macOS.dmg"
+      - name: Package Linux app
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          TAG="${{ github.event.release.tag_name || inputs.tag }}"
+          mkdir -p release-assets
+          tar -czf "release-assets/PLIP-Studio-$TAG-Linux.tar.gz" -C dist PLIP-Studio
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: ${{ github.event.release.tag_name }}
-          files: |
-            installer/PLIP-Studio-Setup-${{ github.event.release.tag_name }}.exe
-          fail_on_unmatched_files: true
+          name: PLIP-Studio-${{ matrix.label }}
+          path: release-assets/*
+          if-no-files-found: error
+      - name: Attach to GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.event.release.tag_name || inputs.tag }}"
+          gh release upload "$TAG" release-assets/* --clobber
